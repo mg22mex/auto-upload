@@ -873,9 +873,9 @@ class TestRemoveFromSellingByTitle(unittest.TestCase):
             patch("src.facebook.remover._wait_deleted_card_settle") as settle,
             patch("src.facebook.remover._wait_title_needles_hidden", return_value=True),
             patch(
-                "src.facebook.remover._title_still_on_selling_shelf",
-                return_value=False,
-            ),
+                "src.facebook.remover._verify_title_delete_after_reload",
+                return_value=True,
+            ) as verify,
         ):
             ok = remove_from_selling_by_title(
                 page, ["2018 Audi Q5"], action="delete"
@@ -885,6 +885,7 @@ class TestRemoveFromSellingByTitle(unittest.TestCase):
         menu.assert_called_with(page, action="delete")
         confirm.assert_called()
         settle.assert_called()
+        verify.assert_called()
 
     def test_unconfirmed_when_title_still_visible(self):
         from src.facebook.remover import remove_from_selling_by_title
@@ -904,8 +905,8 @@ class TestRemoveFromSellingByTitle(unittest.TestCase):
             patch("src.facebook.remover._wait_deleted_card_settle"),
             patch("src.facebook.remover._wait_title_needles_hidden", return_value=False),
             patch(
-                "src.facebook.remover._title_still_on_selling_shelf",
-                return_value=True,
+                "src.facebook.remover._verify_title_delete_after_reload",
+                return_value=False,
             ),
         ):
             ok = remove_from_selling_by_title(
@@ -913,8 +914,8 @@ class TestRemoveFromSellingByTitle(unittest.TestCase):
             )
         self.assertFalse(ok)
 
-    def test_settle_before_post_check_after_delete_confirm(self):
-        """Detach/settle must run before shelf reload post-check."""
+    def test_settle_then_hard_reload_before_post_check(self):
+        """Settle → soft hidden wait → hard reload verify (not stale DOM)."""
         from src.facebook.remover import remove_from_selling_by_title
 
         page = MagicMock()
@@ -928,9 +929,9 @@ class TestRemoveFromSellingByTitle(unittest.TestCase):
             order.append("hidden")
             return True
 
-        def _still(*_a, **_k):
-            order.append("postcheck")
-            return False
+        def _verify(*_a, **_k):
+            order.append("reload_verify")
+            return True
 
         with (
             patch("src.facebook.remover._sort_selling_oldest_first"),
@@ -951,15 +952,67 @@ class TestRemoveFromSellingByTitle(unittest.TestCase):
                 side_effect=_hidden,
             ),
             patch(
-                "src.facebook.remover._title_still_on_selling_shelf",
-                side_effect=_still,
+                "src.facebook.remover._verify_title_delete_after_reload",
+                side_effect=_verify,
             ),
         ):
             ok = remove_from_selling_by_title(
                 page, ["2018 Audi Q5"], action="delete"
             )
         self.assertTrue(ok)
-        self.assertEqual(order[:3], ["settle", "hidden", "postcheck"])
+        self.assertEqual(order[:3], ["settle", "hidden", "reload_verify"])
+
+    def test_verify_after_reload_ok_when_stale_dom_cleared(self):
+        """Title still in live DOM is ignored; gone after page.reload → OK."""
+        from src.facebook.remover import _verify_title_delete_after_reload
+
+        page = MagicMock()
+        with (
+            patch("src.facebook.remover._reload_selling_shelf_fresh") as reload_fn,
+            patch(
+                "src.facebook.remover._title_still_on_selling_shelf",
+                return_value=False,
+            ),
+        ):
+            ok = _verify_title_delete_after_reload(
+                page, ["2018 Audi Q5"], require_year=True
+            )
+        self.assertTrue(ok)
+        reload_fn.assert_called()
+
+    def test_verify_ok_when_item_url_unreachable(self):
+        from src.facebook.remover import _verify_title_delete_after_reload
+
+        page = MagicMock()
+        with (
+            patch("src.facebook.remover._reload_selling_shelf_fresh"),
+            patch(
+                "src.facebook.remover._title_still_on_selling_shelf",
+                return_value=True,
+            ),
+            patch(
+                "src.facebook.remover._item_listing_unreachable",
+                return_value=True,
+            ),
+        ):
+            ok = _verify_title_delete_after_reload(
+                page,
+                ["2018 Audi Q5"],
+                item_id="555",
+                listing_url="https://www.facebook.com/marketplace/item/555/",
+            )
+        self.assertTrue(ok)
+
+    def test_reload_selling_shelf_fresh_calls_reload(self):
+        from src.facebook.remover import _reload_selling_shelf_fresh
+
+        page = MagicMock()
+        with patch("src.facebook.remover._sort_selling_oldest_first"):
+            _reload_selling_shelf_fresh(page)
+        page.goto.assert_called()
+        page.reload.assert_called_with(
+            wait_until="domcontentloaded", timeout=90_000
+        )
 
     def test_wait_deleted_card_settle_waits_detached(self):
         from src.facebook.remover import _wait_deleted_card_settle
@@ -999,8 +1052,8 @@ class TestRemoveFromSellingByTitle(unittest.TestCase):
             patch("src.facebook.remover._wait_deleted_card_settle"),
             patch("src.facebook.remover._wait_title_needles_hidden", return_value=True),
             patch(
-                "src.facebook.remover._title_still_on_selling_shelf",
-                return_value=False,
+                "src.facebook.remover._verify_title_delete_after_reload",
+                return_value=True,
             ),
         ):
             ok = remove_from_selling_by_title(

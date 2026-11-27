@@ -426,7 +426,12 @@ def remove_vehicle_listing(
         )
         # Year-lock title match (2019 Porsche must not hit 2023 Porsche Cayenne).
         if remove_from_selling_by_title(
-            page, needles, action=action, require_year=True
+            page,
+            needles,
+            action=action,
+            require_year=True,
+            item_id=item_id or "",
+            listing_url=listing_url or "",
         ):
             return True
         # Never fall back to Mark as sold on delete/bump — sold ghosts cause
@@ -1771,6 +1776,148 @@ def _title_still_on_selling_shelf(
     return False
 
 
+def _reload_selling_shelf_fresh(page: Page) -> None:
+    """Hard-navigate + reload selling shelf to drop stale React card cache.
+
+    After Delete confirm the current DOM often still shows the deleted card
+    until a full reload; soft waits alone cause false ``still sees title``.
+    """
+    try:
+        page.goto(SELLING_URL, wait_until="domcontentloaded", timeout=90_000)
+        page.wait_for_timeout(600)
+    except Exception:
+        pass
+    try:
+        page.reload(wait_until="domcontentloaded", timeout=90_000)
+    except Exception:
+        try:
+            page.goto(SELLING_URL, wait_until="domcontentloaded", timeout=90_000)
+        except Exception:
+            pass
+    try:
+        page.wait_for_timeout(2_000)
+    except Exception:
+        pass
+    _sort_selling_oldest_first(page)
+    for _ in range(3):
+        try:
+            page.mouse.wheel(0, 1_800)
+            page.wait_for_timeout(400)
+        except Exception:
+            break
+    try:
+        page.evaluate("() => window.scrollTo(0, 0)")
+        page.wait_for_timeout(400)
+    except Exception:
+        pass
+
+
+def _item_listing_unreachable(
+    page: Page,
+    *,
+    item_id: str = "",
+    listing_url: str = "",
+) -> bool:
+    """True when ``/marketplace/item/<id>/`` is 404 / unavailable after delete."""
+    url = (listing_url or "").strip()
+    if url and not url.startswith("http"):
+        url = f"https://www.facebook.com{url}"
+    iid = (item_id or "").strip()
+    if not url and iid.isdigit():
+        url = f"https://www.facebook.com/marketplace/item/{iid}/"
+    if not url:
+        return False
+    try:
+        page.goto(url, wait_until="domcontentloaded", timeout=60_000)
+        page.wait_for_timeout(1_200)
+    except Exception as exc:
+        print(
+            f"  shelf title: item URL nav failed (treat as gone) url={url!r}: {exc}",
+            flush=True,
+        )
+        return True
+    gone = (
+        _is_content_unavailable(page)
+        or _listing_already_gone(page, listing_url=url, item_id=iid)
+        or _detail_looks_manually_gone(page)
+    )
+    if gone:
+        print(
+            f"  shelf title: item URL unreachable/deleted url={url!r}",
+            flush=True,
+        )
+    return gone
+
+
+def _verify_title_delete_after_reload(
+    page: Page,
+    needles: list[str],
+    *,
+    max_scrolls: int = 12,
+    require_year: bool = False,
+    item_id: str = "",
+    listing_url: str = "",
+) -> bool:
+    """Confirm title-match delete via fresh shelf reload (+ optional item URL).
+
+    Returns True when the year-locked title is gone after reload, or when the
+    direct item URL is no longer reachable. Stale in-place DOM is ignored.
+    """
+    scrolls = max(4, min(int(max_scrolls), 12))
+    for attempt in (1, 2):
+        print(
+            f"  shelf title: post-delete verify reload pass={attempt}/2 "
+            f"(needles={needles[:2]!r})",
+            flush=True,
+        )
+        _reload_selling_shelf_fresh(page)
+        if not _title_still_on_selling_shelf(
+            page,
+            needles,
+            max_scrolls=scrolls if attempt == 1 else min(scrolls, 8),
+            require_year=require_year,
+        ):
+            print(
+                f"  shelf title delete verified — card gone after reload "
+                f"pass={attempt} (needles={needles[:2]!r})",
+                flush=True,
+            )
+            return True
+        if attempt == 1:
+            try:
+                page.wait_for_timeout(2_500)
+            except Exception:
+                pass
+
+    if item_id or listing_url:
+        if _item_listing_unreachable(
+            page, item_id=item_id, listing_url=listing_url
+        ):
+            # Confirm shelf once more after detail check.
+            _reload_selling_shelf_fresh(page)
+            if not _title_still_on_selling_shelf(
+                page,
+                needles,
+                max_scrolls=min(scrolls, 8),
+                require_year=require_year,
+            ):
+                print(
+                    f"  shelf title delete verified — item URL gone + shelf clear "
+                    f"(needles={needles[:2]!r})",
+                    flush=True,
+                )
+                return True
+            # Item URL dead is enough when Delete was confirmed — shelf may still
+            # show a ghost of an identical duplicate title.
+            print(
+                f"  shelf title delete verified — item URL unreachable "
+                f"(needles={needles[:2]!r} item_id={item_id!r})",
+                flush=True,
+            )
+            return True
+    return False
+
+
 def remove_from_selling_by_title(
     page: Page,
     title_needles: list[str],
@@ -1778,6 +1925,8 @@ def remove_from_selling_by_title(
     action: str = "delete",
     max_scrolls: int = 24,
     require_year: bool = False,
+    item_id: str = "",
+    listing_url: str = "",
 ) -> bool:
     """Hard-delete via selling shelf matched by vehicle title.
 
@@ -1785,7 +1934,8 @@ def remove_from_selling_by_title(
       1. ``Más opciones para {title}`` / ``More options for {title}`` aria menu
       2. Visible title text on the card (e.g. ``2018 Audi Q5``) → ⋮ on that card
       3. Click Delete listing / Eliminar publicación → confirm dialog
-      4. Verify the titled card vanished from ``/you/selling``
+      4. Settle mutation, **hard-reload** selling shelf, verify title gone
+         (optional: item URL unreachable → confirmed)
 
     ``require_year`` (sync.db fallbacks): only match cards that share the needle's
     model year so ``2019 Porsche Cayenne`` cannot hit ``2023 Porsche Cayenne``.
@@ -1893,21 +2043,43 @@ def remove_from_selling_by_title(
             page.wait_for_timeout(800)
             _confirm_if_needed(page, prefer_delete=True)
             _dismiss_delete_survey_if_needed(page)
-        # FB keeps the card in the DOM briefly after Delete confirm — wait for
-        # detach / settle BEFORE any shelf reload post-check (false-negative abort).
+        # Wait for delete mutation; do NOT trust the live React shelf DOM.
         _wait_deleted_card_settle(page, matched, settle_ms=2_800)
+        # Soft wait only — final authority is hard reload below.
         _wait_title_needles_hidden(
-            page, needles, timeout_ms=8_000, require_year=require_year
+            page, needles, timeout_ms=4_000, require_year=require_year
         )
-    else:
-        page.wait_for_timeout(1_800)
+        if _verify_title_delete_after_reload(
+            page,
+            needles,
+            max_scrolls=min(max_scrolls, 12),
+            require_year=require_year,
+            item_id=item_id,
+            listing_url=listing_url,
+        ):
+            return True
+        # Last-chance: lingering confirm modal, then hard reload again.
+        _confirm_if_needed(page, prefer_delete=True)
+        _dismiss_delete_survey_if_needed(page)
+        page.wait_for_timeout(1_500)
+        if _verify_title_delete_after_reload(
+            page,
+            needles,
+            max_scrolls=8,
+            require_year=require_year,
+            item_id=item_id,
+            listing_url=listing_url,
+        ):
+            return True
+        print(
+            f"  shelf title action={action} clicked; post-check still sees title "
+            f"after reload (treating as unconfirmed)",
+            flush=True,
+        )
+        return False
 
-    # Confirm removal: titled card must vanish from the selling shelf.
-    try:
-        page.goto(SELLING_URL, wait_until="domcontentloaded", timeout=90_000)
-        page.wait_for_timeout(2_500)
-    except Exception:
-        pass
+    page.wait_for_timeout(1_800)
+    _reload_selling_shelf_fresh(page)
     if not _title_still_on_selling_shelf(
         page,
         needles,
@@ -1915,42 +2087,11 @@ def remove_from_selling_by_title(
         require_year=require_year,
     ):
         print(
-            f"  shelf title delete verified — card gone "
+            f"  shelf title action={action} verified — card gone "
             f"(needles={needles[:2]!r})",
             flush=True,
         )
         return True
-    # DOM lag after reload: one more settle before treating as unconfirmed.
-    if action == "delete":
-        page.wait_for_timeout(2_800)
-        if not _title_still_on_selling_shelf(
-            page,
-            needles,
-            max_scrolls=min(max_scrolls, 8),
-            require_year=require_year,
-        ):
-            print(
-                f"  shelf title delete verified after settle "
-                f"(needles={needles[:2]!r})",
-                flush=True,
-            )
-            return True
-        # Last-chance: confirm modal may still be open after reload race.
-        _confirm_if_needed(page, prefer_delete=True)
-        _dismiss_delete_survey_if_needed(page)
-        page.wait_for_timeout(2_000)
-        if not _title_still_on_selling_shelf(
-            page,
-            needles,
-            max_scrolls=min(max_scrolls, 8),
-            require_year=require_year,
-        ):
-            print(
-                f"  shelf title delete verified after modal retry "
-                f"(needles={needles[:2]!r})",
-                flush=True,
-            )
-            return True
     print(
         f"  shelf title action={action} clicked; post-check still sees title "
         f"(treating as unconfirmed)",
@@ -2128,20 +2269,30 @@ def _wait_until_item_gone_from_shelf(
     """
     if thorough or not quick:
         # Default one thorough pass (FB_SHELF_CONFIRM_PASSES); second only if needed.
-        passes = _shelf_confirm_passes()
+        # Always hard-reload before scanning — stale React DOM keeps deleted cards.
+        passes = max(2, _shelf_confirm_passes())
         for attempt in range(passes):
+            try:
+                page.wait_for_timeout(2_500 if attempt == 0 else 1_500)
+            except Exception:
+                pass
+            _reload_selling_shelf_fresh(page)
             if not _item_on_active_selling_shelf(page, item_id, max_scrolls=10):
                 print(
                     f"  shelf confirm (thorough): item {item_id} gone "
-                    f"(pass {attempt + 1}/{passes})"
+                    f"(pass {attempt + 1}/{passes} after reload)"
                 )
                 return True
             print(
                 f"  shelf confirm (thorough): item {item_id} still listed "
-                f"(pass {attempt + 1}/{passes})"
+                f"(pass {attempt + 1}/{passes} after reload)"
             )
-            if attempt + 1 < passes:
-                _settle(page, 1_200)
+        # Item URL unreachable → treat as confirmed delete.
+        if _item_listing_unreachable(page, item_id=item_id):
+            print(
+                f"  shelf confirm: item {item_id} URL unreachable — confirmed gone"
+            )
+            return True
         print(f"  shelf confirm: item {item_id} still on selling dashboard")
         return False
 

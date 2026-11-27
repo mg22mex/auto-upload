@@ -317,6 +317,8 @@ def hard_delete_listing_via_playwright(
                 needles,
                 action="delete",
                 require_year=strict_year,
+                item_id=item_id,
+                listing_url=href,
             )
         except Exception as exc:
             print(f"  UI title-match delete fail item={item_id}: {exc}", flush=True)
@@ -4680,6 +4682,8 @@ def purge_old_listings_on_page(
                     needles,
                     action="delete",
                     require_year=strict_year,
+                    item_id=card.item_id,
+                    listing_url=listing_url,
                 )
         else:
             ok = _remove_from_selling_shelf(
@@ -4699,6 +4703,8 @@ def purge_old_listings_on_page(
                     needles,
                     action="delete",
                     require_year=strict_year,
+                    item_id=card.item_id,
+                    listing_url=listing_url,
                 )
 
         if not ok and listing_url and not used_db_fallback:
